@@ -1,5 +1,6 @@
 import os
 from decimal import Decimal, InvalidOperation
+from collections import Counter
 
 import pandas as pd
 import psycopg
@@ -31,6 +32,60 @@ DATASETS = {
         "search": ("area", "element", "item", "unit"),
     },
 }
+
+
+# Friendly names are for display only. SQL still uses the actual column names.
+FIELD_NAMES = {
+    "domain_code": "Dataset code", "domain": "Dataset",
+    "area_code": "Country code", "area": "Country",
+    "element_code": "Measurement code", "element": "Measurement",
+    "month_code": "Month / period code", "month": "Month / period",
+    "item_code": "Activity / category code", "item": "Activity / category",
+    "year_code": "Year code", "year": "Year",
+    "source_code": "Data source code", "source": "Data source",
+    "unit": "Unit", "value": "Measurement value", "flag": "Data quality code",
+    "flag_description": "Data quality / status",
+}
+
+UNIT_NAMES = {"kt": "kilotonnes (kt)", "TJ": "terajoules (TJ)",
+              "°C": "degrees Celsius (°C)"}
+
+
+def named_value(record, field, code_field):
+    return str(record.get(field) or f"Code {record.get(code_field)}")
+
+
+def record_label(record):
+    # Use the descriptions stored alongside the primary key, not guessed codes.
+    parts = [named_value(record, "area", "area_code"),
+             named_value(record, "element", "element_code")]
+    if "month_code" in record:
+        parts.append(named_value(record, "month", "month_code"))
+    if "item_code" in record:
+        parts.append(named_value(record, "item", "item_code"))
+    parts.append(str(record.get("year")))
+    if "source_code" in record:
+        parts.append(named_value(record, "source", "source_code"))
+    return " | ".join(parts)
+
+
+def friendly_record(record):
+    fields = [("Country", named_value(record, "area", "area_code")),
+              ("Measurement", named_value(record, "element", "element_code"))]
+    if "month_code" in record:
+        fields.append(("Month / period", named_value(record, "month", "month_code")))
+    if "item_code" in record:
+        fields.append(("Activity / category", named_value(record, "item", "item_code")))
+    fields.append(("Year", str(record["year"])))
+    if "source_code" in record:
+        fields.append(("Data source", named_value(record, "source", "source_code")))
+    unit = record.get("unit")
+    fields.extend([
+        ("Measurement value", str(record["value"])),
+        ("Unit", UNIT_NAMES.get(unit, unit or "Not specified")),
+        ("Data quality / status", record.get("flag_description") or record.get("flag") or "Not specified"),
+    ])
+    st.table(pd.DataFrame(fields, columns=["Attribute", "Value"]).set_index("Attribute"))
 
 
 def get_connection():
@@ -97,7 +152,10 @@ def show_change(table):
         else:
             st.write("No record existed with this primary key.")
         st.markdown("**After**")
-        show_rows(after)
+        if after:
+            show_rows(after)
+        else:
+            st.write("No record remains with this primary key.")
         if st.button("Clear result", key=f"clear_{table}"):
             del st.session_state[f"change_{table}"]
             st.rerun()
@@ -136,6 +194,7 @@ def update_record(config, record, token):
     table = config["table"]
     columns = config["key"]
     with st.form(f"update_{token}"):
+        st.caption(record_label(record))
         value = st.text_input("New measurement value", value=str(record["value"]))
         submitted = st.form_submit_button("Update record")
     if submitted:
@@ -167,7 +226,9 @@ def insert_record(config, record, token):
         left, right = st.columns(2)
         for i, (column, old) in enumerate(record.items()):
             with (left if i % 2 == 0 else right):
-                label = column + (" (PK)" if column in config["key"] else "")
+                label = FIELD_NAMES.get(column, column)
+                if column in config["key"]:
+                    label += " (primary key)"
                 values[column] = st.text_input(label, value="" if old is None else str(old), key=f"insert_{token}_{column}")
         submitted = st.form_submit_button("Insert record")
     if submitted:
@@ -192,13 +253,58 @@ def insert_record(config, record, token):
             show_error(error)
 
 
+def delete_record(config, record, token):
+    table = config["table"]
+    columns = config["key"]
+    st.warning("Deleting this record permanently removes it from PostgreSQL. Only delete records you intend to remove.")
+    st.write(record_label(record))
+    st.caption(f"Current value: {record['value']} {record.get('unit') or ''}")
+    with st.form(f"delete_{token}", clear_on_submit=True):
+        confirmed = st.checkbox("I confirm that I want to permanently delete this record.")
+        submitted = st.form_submit_button("Delete record")
+    if not submitted:
+        return
+    if not confirmed:
+        st.warning("Check the confirmation box before deleting.")
+        return
+    try:
+        keys = tuple(record[c] for c in columns)
+        # Lock the row, confirm it still matches the displayed record, and
+        # delete by the full composite primary key in a single transaction.
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql.SQL("SELECT * FROM {} WHERE {} FOR UPDATE").format(
+                    table_id(table), key_where(columns)), keys)
+                before = cur.fetchall()
+                if len(before) != 1 or before[0] != record:
+                    raise ValueError("The record has changed or no longer exists. Refresh and try again.")
+                cur.execute(sql.SQL("DELETE FROM {} WHERE {} RETURNING *").format(
+                    table_id(table), key_where(columns)), keys)
+                deleted = cur.fetchall()
+                if len(deleted) != 1:
+                    raise ValueError("Expected to delete exactly one record. No changes committed.")
+                cur.execute(sql.SQL("SELECT * FROM {} WHERE {}").format(
+                    table_id(table), key_where(columns)), keys)
+                after = cur.fetchall()
+                if after:
+                    raise ValueError("The record still exists. No changes committed.")
+        st.session_state[f"change_{table}"] = ("DELETE", deleted, after)
+        st.session_state[f"reset_record_{table}"] = True
+        st.rerun()
+    except (psycopg.Error, ValueError) as error:
+        show_error(error)
+
+
 def dataset_page(config):
     table = config["table"]
     keys = config["key"]
+    if st.session_state.pop(f"reset_record_{table}", False):
+        st.session_state.pop(f"record_{table}", None)
     show_change(table)
     areas = run_query(sql.SQL("SELECT DISTINCT area_code, area FROM {} ORDER BY area_code, area").format(table_id(table)))
     years = run_query(sql.SQL("SELECT DISTINCT year FROM {} ORDER BY year DESC").format(table_id(table)))
-    a, b, c = st.columns(3)
+    elements = run_query(sql.SQL("SELECT DISTINCT element_code, element FROM {} ORDER BY element_code, element").format(table_id(table)))
+    a, b, c, d = st.columns(4)
     with a:
         area_options = [None] + list(dict.fromkeys(row["area_code"] for row in areas))
         names = {row["area_code"]: row["area"] for row in areas}
@@ -206,7 +312,12 @@ def dataset_page(config):
     with b:
         year = st.selectbox("Year", [None] + [row["year"] for row in years], format_func=lambda x: "All years" if x is None else str(x), key=f"year_{table}")
     with c:
-        search = st.text_input("Search records", key=f"search_{table}", placeholder="Element, item, unit, etc.")
+        element_names = {row["element_code"]: row["element"] for row in elements}
+        element = st.selectbox("Measurement", [None] + list(element_names),
+            format_func=lambda x: "All measurements" if x is None else (element_names[x] or f"Code {x}"),
+            key=f"element_{table}")
+    with d:
+        search = st.text_input("Search records", key=f"search_{table}", placeholder="Month, activity, unit, etc.")
     conditions, params = [], []
     if area is not None:
         conditions.append(sql.SQL("area_code = %s"))
@@ -214,8 +325,12 @@ def dataset_page(config):
     if year is not None:
         conditions.append(sql.SQL("year = %s"))
         params.append(year)
+    if element is not None:
+        conditions.append(sql.SQL("element_code = %s"))
+        params.append(element)
     if search.strip():
-        conditions.append(sql.SQL("strpos(lower(concat_ws(' ', {})), lower(%s)) > 0").format(identifiers(config["search"])))
+        search_columns = tuple(dict.fromkeys((*config["search"], *keys)))
+        conditions.append(sql.SQL("strpos(lower(concat_ws(' ', {})), lower(%s)) > 0").format(identifiers(search_columns)))
         params.append(search.strip())
     where = sql.SQL(" AND ").join(conditions) if conditions else sql.SQL("TRUE")
     count = run_query(sql.SQL("SELECT COUNT(*) AS total FROM {} WHERE {}").format(table_id(table), where), params)[0]["total"]
@@ -230,16 +345,27 @@ def dataset_page(config):
     st.download_button("Download displayed records (CSV)", pd.DataFrame(rows).to_csv(index=False), f"{table}.csv", "text/csv", key=f"download_{table}")
     lookup = {tuple(row[k] for k in keys): row for row in rows}
     st.subheader("Record details")
-    selected = st.selectbox("Select record by primary key", list(lookup), format_func=lambda k: " | ".join(f"{c}: {v}" for c, v in zip(keys, k)), key=f"record_{table}")
+    labels = {key: record_label(row) for key, row in lookup.items()}
+    duplicates = Counter(labels.values())
+    for key, label in labels.items():
+        if duplicates[label] > 1:
+            labels[key] = label + " | Codes: " + "/".join(map(str, key))
+    selected = st.selectbox("Select a record", list(lookup),
+        format_func=lambda k: labels[k], key=f"record_{table}")
     record = lookup[selected]
     token = table + "_" + "_".join(map(str, selected))
-    show_rows([record])
+    friendly_record(record)
+    with st.expander("Database attributes and primary key"):
+        st.caption("Original SQL column names and stored values.")
+        show_rows([record])
     with st.expander("Annual trend for selected measurement"):
         annual_trend(config, record)
     with st.expander("Update existing record"):
         update_record(config, record, token)
     with st.expander("Insert new record"):
         insert_record(config, record, token)
+    with st.expander("Delete existing record"):
+        delete_record(config, record, token)
 
 
 def analytics_page():
